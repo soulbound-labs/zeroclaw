@@ -444,17 +444,6 @@ impl Agent {
             config.api_key.as_deref(),
         )?);
 
-        let composio_key = if config.composio.enabled {
-            config.composio.api_key.as_deref()
-        } else {
-            None
-        };
-        let composio_entity_id = if config.composio.enabled {
-            Some(config.composio.entity_id.as_str())
-        } else {
-            None
-        };
-
         let (
             mut tools,
             delegate_handle,
@@ -467,8 +456,6 @@ impl Agent {
             &security,
             runtime,
             memory.clone(),
-            composio_key,
-            composio_entity_id,
             &config.browser,
             &config.http_request,
             &config.web_fetch,
@@ -1442,10 +1429,7 @@ impl Agent {
                 sp.set_status(true);
                 // Provider identity, at parity with run_tool_call_loop's
                 // `llm.call` (the streaming path otherwise left it empty).
-                sp.set_attr(
-                    "gen_ai.system",
-                    AttrValue::Str(self.provider_name.clone()),
-                );
+                sp.set_attr("gen_ai.system", AttrValue::Str(self.provider_name.clone()));
                 // Token usage from the streamed completion's terminal frame
                 // (requested via `stream_options.include_usage`), mirroring the
                 // non-streaming `llm.call` so streamed turns have cost visibility.

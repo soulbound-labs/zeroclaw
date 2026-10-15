@@ -999,7 +999,11 @@ mod tests {
         let child = root.child_span("agent.step");
         let grandchild = child.child_span("llm.call");
 
-        assert_eq!(root.environment.as_deref(), Some("prod"), "root carries env");
+        assert_eq!(
+            root.environment.as_deref(),
+            Some("prod"),
+            "root carries env"
+        );
         assert_eq!(
             child.environment.as_deref(),
             Some("prod"),

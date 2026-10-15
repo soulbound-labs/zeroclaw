@@ -3823,24 +3823,16 @@ mod tests {
             modalities: Some(vec!["image".into()]),
             ..ProviderRuntimeOptions::default()
         };
-        let result = create_provider_with_url_and_options(
-            "openrouter",
-            Some("test-key"),
-            None,
-            &options,
-        );
+        let result =
+            create_provider_with_url_and_options("openrouter", Some("test-key"), None, &options);
         assert!(result.is_ok());
     }
 
     #[test]
     fn factory_openrouter_without_workspace_does_not_crash() {
         let options = ProviderRuntimeOptions::default();
-        let result = create_provider_with_url_and_options(
-            "openrouter",
-            Some("test-key"),
-            None,
-            &options,
-        );
+        let result =
+            create_provider_with_url_and_options("openrouter", Some("test-key"), None, &options);
         assert!(result.is_ok());
     }
 
@@ -3851,12 +3843,8 @@ mod tests {
             workspace_dir: Some(std::env::temp_dir()),
             ..ProviderRuntimeOptions::default()
         };
-        let result = create_provider_with_url_and_options(
-            "anthropic",
-            Some("test-key"),
-            None,
-            &options,
-        );
+        let result =
+            create_provider_with_url_and_options("anthropic", Some("test-key"), None, &options);
         // Anthropic ignores modalities/workspace — should not crash
         assert!(result.is_ok());
     }

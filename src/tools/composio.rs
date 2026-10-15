@@ -5,8 +5,16 @@
 //
 // This is opt-in. Users who prefer sovereign/local-only mode skip this entirely.
 // The Composio API key is stored in the encrypted secret store.
+//
+// Two transports are supported:
+// - Direct: the pod holds a Composio API key and calls backend.composio.dev.
+// - Proxy: the pod holds only a per-user bearer token and POSTs every
+//   operation to an identity-bound proxy (ClawCraft `/composio-proxy`), which
+//   authenticates the pod, binds the Composio user id server-side and relays
+//   Composio's raw response body.
 
 use super::traits::{Tool, ToolResult};
+use crate::config::ComposioConfig;
 use crate::security::SecurityPolicy;
 use crate::security::policy::ToolOperation;
 use anyhow::Context;
@@ -23,18 +31,58 @@ const COMPOSIO_API_BASE_V3: &str = "https://backend.composio.dev/api/v3";
 const COMPOSIO_API_BASE_V2: &str = "https://backend.composio.dev/api";
 const COMPOSIO_TOOL_VERSION_LATEST: &str = "latest";
 
-fn ensure_https(url: &str) -> anyhow::Result<()> {
-    if !url.starts_with("https://") {
-        anyhow::bail!(
-            "Refusing to transmit sensitive data over non-HTTPS URL: URL scheme must be https"
-        );
+/// Hosts that may be reached over plain `http://` (local development only).
+/// Matched exactly against the parsed URL host — no suffix matching, so
+/// `localhost.evil.com` is rejected.
+const LOCAL_HTTP_HOSTS: &[&str] = &["localhost", "127.0.0.1", "::1", "host.docker.internal"];
+
+/// Refuse to send credentials anywhere that is not HTTPS, except plain HTTP
+/// to a loopback / docker-host address for local development.
+fn ensure_https_or_local(url: &str) -> anyhow::Result<()> {
+    let parsed = reqwest::Url::parse(url)
+        .with_context(|| format!("Refusing to transmit sensitive data: invalid URL '{url}'"))?;
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" => {
+            // `Url::host_str` keeps the brackets around IPv6 literals ("[::1]").
+            let host = parsed
+                .host_str()
+                .unwrap_or_default()
+                .trim_start_matches('[')
+                .trim_end_matches(']');
+            if LOCAL_HTTP_HOSTS
+                .iter()
+                .any(|allowed| host.eq_ignore_ascii_case(allowed))
+            {
+                Ok(())
+            } else {
+                anyhow::bail!(
+                    "Refusing to transmit sensitive data over plain HTTP to host '{host}': \
+                     use https://, or http:// only to localhost, 127.0.0.1, ::1 or host.docker.internal"
+                )
+            }
+        }
+        other => anyhow::bail!(
+            "Refusing to transmit sensitive data over non-HTTPS URL: unsupported scheme '{other}'"
+        ),
     }
-    Ok(())
+}
+
+/// How `ComposioTool` reaches the Composio platform.
+#[derive(Debug, Clone)]
+pub enum ComposioTransport {
+    /// Call `backend.composio.dev` directly with a tenant API key (`x-api-key`).
+    Direct { api_key: String },
+    /// POST every operation as JSON `{"op": ..., ...}` to an identity-bound
+    /// proxy. `auth_header` is sent verbatim as the `Authorization` header.
+    /// The proxy holds the Composio key and resolves the user id server-side,
+    /// so proxy request bodies never carry identity fields.
+    Proxy { url: String, auth_header: String },
 }
 
 /// A tool that proxies actions to the Composio managed tool platform.
 pub struct ComposioTool {
-    api_key: String,
+    transport: ComposioTransport,
     default_entity_id: String,
     security: Arc<SecurityPolicy>,
     recent_connected_accounts: RwLock<HashMap<String, String>>,
@@ -42,13 +90,46 @@ pub struct ComposioTool {
 }
 
 impl ComposioTool {
+    /// Direct transport: the pod holds a Composio API key.
     pub fn new(
         api_key: &str,
         default_entity_id: Option<&str>,
         security: Arc<SecurityPolicy>,
     ) -> Self {
+        Self::with_transport(
+            ComposioTransport::Direct {
+                api_key: api_key.to_string(),
+            },
+            default_entity_id,
+            security,
+        )
+    }
+
+    /// Proxy transport: every network operation is POSTed to `url` with
+    /// `Authorization: <auth_header>`; the proxy binds identity server-side.
+    pub fn with_proxy(
+        url: &str,
+        auth_header: &str,
+        default_entity_id: Option<&str>,
+        security: Arc<SecurityPolicy>,
+    ) -> Self {
+        Self::with_transport(
+            ComposioTransport::Proxy {
+                url: url.trim().to_string(),
+                auth_header: auth_header.trim().to_string(),
+            },
+            default_entity_id,
+            security,
+        )
+    }
+
+    fn with_transport(
+        transport: ComposioTransport,
+        default_entity_id: Option<&str>,
+        security: Arc<SecurityPolicy>,
+    ) -> Self {
         Self {
-            api_key: api_key.to_string(),
+            transport,
             default_entity_id: normalize_entity_id(default_entity_id.unwrap_or("default")),
             security,
             recent_connected_accounts: RwLock::new(HashMap::new()),
@@ -56,8 +137,128 @@ impl ComposioTool {
         }
     }
 
+    /// Build the tool from `[composio]` config. Returns `None` unless the
+    /// section is enabled AND carries at least one transport. The proxy wins
+    /// when both `proxy_url` and `api_key` are set.
+    pub fn from_config(cfg: &ComposioConfig, security: Arc<SecurityPolicy>) -> Option<Self> {
+        if !cfg.is_active() {
+            return None;
+        }
+        let entity_id = Some(cfg.entity_id.as_str());
+        if cfg.has_proxy() {
+            let url = cfg.proxy_url.as_deref().unwrap_or_default();
+            let auth_header = cfg.auth_header.as_deref().unwrap_or_default();
+            return Some(Self::with_proxy(url, auth_header, entity_id, security));
+        }
+        let api_key = cfg.api_key.as_deref().unwrap_or_default().trim();
+        Some(Self::new(api_key, entity_id, security))
+    }
+
+    /// The configured transport.
+    pub fn transport(&self) -> &ComposioTransport {
+        &self.transport
+    }
+
+    /// True when every network operation is routed through the identity-bound proxy.
+    pub fn is_proxy(&self) -> bool {
+        matches!(self.transport, ComposioTransport::Proxy { .. })
+    }
+
+    /// API key for Direct-only operations; errors in proxy mode.
+    fn direct_api_key(&self) -> anyhow::Result<&str> {
+        match &self.transport {
+            ComposioTransport::Direct { api_key } => Ok(api_key.as_str()),
+            ComposioTransport::Proxy { .. } => anyhow::bail!(
+                "This Composio operation talks to backend.composio.dev directly and is unavailable in proxy mode"
+            ),
+        }
+    }
+
     fn client(&self) -> Client {
         crate::config::build_runtime_proxy_client_with_timeouts("tool.composio", 60, 10)
+    }
+
+    // ── Proxy transport ──────────────────────────────────────────
+
+    /// Pure request builder for the proxy transport: returns the proxy URL
+    /// verbatim and the body `{"op": op, ...fields}`. Never adds identity
+    /// fields (`user_id`, `entity_id`, `connected_account_id`) or `version`.
+    fn build_proxy_request(
+        &self,
+        op: &str,
+        fields: serde_json::Value,
+    ) -> (String, serde_json::Value) {
+        let url = match &self.transport {
+            ComposioTransport::Proxy { url, .. } => url.clone(),
+            ComposioTransport::Direct { .. } => String::new(),
+        };
+        let mut body = json!({ "op": op });
+        if let Some(extra) = fields.as_object() {
+            for (key, value) in extra {
+                body[key] = value.clone();
+            }
+        }
+        (url, body)
+    }
+
+    /// Body fields for `op = "execute"`. Mirrors `build_execute_action_v3_request`:
+    /// `text` (NLP) is preferred over structured `arguments` when provided.
+    fn proxy_execute_fields(
+        tool_slug: &str,
+        params: serde_json::Value,
+        text: Option<&str>,
+    ) -> serde_json::Value {
+        let mut fields = json!({ "slug": tool_slug });
+        if let Some(nl_text) = text {
+            fields["text"] = json!(nl_text);
+        } else {
+            fields["arguments"] = params;
+        }
+        fields
+    }
+
+    /// Body fields for the toolkit-filtered list ops; `toolkit` is omitted when
+    /// no (non-blank) app filter is given.
+    fn proxy_toolkit_fields(app_name: Option<&str>) -> serde_json::Value {
+        let mut fields = json!({});
+        if let Some(app) = app_name
+            .map(normalize_app_slug)
+            .filter(|app| !app.is_empty())
+        {
+            fields["toolkit"] = json!(app);
+        }
+        fields
+    }
+
+    /// POST one operation to the proxy and return Composio's raw JSON body.
+    async fn proxy_call(
+        &self,
+        op: &str,
+        fields: serde_json::Value,
+    ) -> anyhow::Result<serde_json::Value> {
+        let ComposioTransport::Proxy { auth_header, .. } = &self.transport else {
+            anyhow::bail!("Composio proxy transport is not configured");
+        };
+        let (url, body) = self.build_proxy_request(op, fields);
+        ensure_https_or_local(&url)?;
+
+        let mut req = self.client().post(&url).json(&body);
+        if !auth_header.is_empty() {
+            req = req.header(reqwest::header::AUTHORIZATION, auth_header.as_str());
+        }
+
+        let resp = req
+            .send()
+            .await
+            .with_context(|| format!("Composio proxy request '{op}' failed"))?;
+        if !resp.status().is_success() {
+            let err = response_error(resp).await;
+            anyhow::bail!("Composio proxy '{op}' failed: {err}");
+        }
+
+        resp.json()
+            .await
+            .with_context(|| format!("Failed to decode Composio proxy '{op}' response"))
     }
 
     /// List available Composio apps/actions for the authenticated user.
@@ -71,23 +272,35 @@ impl ComposioTool {
     }
 
     async fn list_actions_v3(&self, app_name: Option<&str>) -> anyhow::Result<Vec<ComposioAction>> {
-        let url = format!("{COMPOSIO_API_BASE_V3}/tools");
-        let req = self
-            .client()
-            .get(&url)
-            .header("x-api-key", &self.api_key)
-            .query(&Self::build_list_actions_v3_query(app_name));
+        // Both transports yield Composio's raw `GET /api/v3/tools` body, so the
+        // decode and slug-cache priming below are shared.
+        let body: ComposioToolsResponse = match &self.transport {
+            ComposioTransport::Proxy { .. } => {
+                let raw = self
+                    .proxy_call("list_tools", Self::proxy_toolkit_fields(app_name))
+                    .await?;
+                serde_json::from_value(raw)
+                    .context("Failed to decode Composio v3 tools response (via proxy)")?
+            }
+            ComposioTransport::Direct { api_key } => {
+                let url = format!("{COMPOSIO_API_BASE_V3}/tools");
+                let req = self
+                    .client()
+                    .get(&url)
+                    .header("x-api-key", api_key)
+                    .query(&Self::build_list_actions_v3_query(app_name));
 
-        let resp = req.send().await?;
-        if !resp.status().is_success() {
-            let err = response_error(resp).await;
-            anyhow::bail!("Composio v3 API error: {err}");
-        }
+                let resp = req.send().await?;
+                if !resp.status().is_success() {
+                    let err = response_error(resp).await;
+                    anyhow::bail!("Composio v3 API error: {err}");
+                }
 
-        let body: ComposioToolsResponse = resp
-            .json()
-            .await
-            .context("Failed to decode Composio v3 tools response")?;
+                resp.json()
+                    .await
+                    .context("Failed to decode Composio v3 tools response")?
+            }
+        };
         self.update_action_slug_cache_from_v3_items(&body.items);
         Ok(map_v3_tools_to_actions(body.items))
     }
@@ -110,8 +323,23 @@ impl ComposioTool {
         app_name: Option<&str>,
         entity_id: Option<&str>,
     ) -> anyhow::Result<Vec<ComposioConnectedAccount>> {
+        if self.is_proxy() {
+            // The proxy scopes the lookup to the authenticated user; `entity_id`
+            // is intentionally not forwarded.
+            let raw = self
+                .proxy_call(
+                    "list_connected_accounts",
+                    Self::proxy_toolkit_fields(app_name),
+                )
+                .await?;
+            let body: ComposioConnectedAccountsResponse = serde_json::from_value(raw)
+                .context("Failed to decode Composio v3 connected accounts response (via proxy)")?;
+            return Ok(body.items);
+        }
+
+        let api_key = self.direct_api_key()?;
         let url = format!("{COMPOSIO_API_BASE_V3}/connected_accounts");
-        let mut req = self.client().get(&url).header("x-api-key", &self.api_key);
+        let mut req = self.client().get(&url).header("x-api-key", api_key);
 
         req = req.query(&[
             ("limit", "50"),
@@ -207,12 +435,20 @@ impl ComposioTool {
             .map(normalize_app_slug)
             .filter(|app| !app.is_empty())
             .or_else(|| infer_app_slug_from_action_name(action_name));
-        let normalized_entity_id = entity_id.map(normalize_entity_id);
+        // In proxy mode the proxy binds the user and resolves the connected
+        // account server-side, so no identity or account ref leaves the pod.
+        let normalized_entity_id = if self.is_proxy() {
+            None
+        } else {
+            entity_id.map(normalize_entity_id)
+        };
         let explicit_account_ref = connected_account_ref.and_then(|candidate| {
             let trimmed = candidate.trim();
             (!trimmed.is_empty()).then_some(trimmed.to_string())
         });
-        let resolved_account_ref = if explicit_account_ref.is_some() {
+        let resolved_account_ref = if self.is_proxy() {
+            None
+        } else if explicit_account_ref.is_some() {
             explicit_account_ref
         } else {
             self.resolve_connected_account_ref(app_hint.as_deref(), normalized_entity_id.as_deref())
@@ -396,6 +632,16 @@ impl ComposioTool {
         entity_id: Option<&str>,
         connected_account_ref: Option<&str>,
     ) -> anyhow::Result<serde_json::Value> {
+        if self.is_proxy() {
+            return self
+                .proxy_call(
+                    "execute",
+                    Self::proxy_execute_fields(tool_slug, params, text),
+                )
+                .await;
+        }
+
+        let api_key = self.direct_api_key()?;
         let (url, body) = Self::build_execute_action_v3_request(
             tool_slug,
             params,
@@ -404,12 +650,12 @@ impl ComposioTool {
             connected_account_ref,
         );
 
-        ensure_https(&url)?;
+        ensure_https_or_local(&url)?;
 
         let resp = self
             .client()
             .post(&url)
-            .header("x-api-key", &self.api_key)
+            .header("x-api-key", api_key)
             .json(&body)
             .send()
             .await?;
@@ -455,6 +701,7 @@ impl ComposioTool {
             }
         };
 
+        let api_key = self.direct_api_key()?;
         let url = format!("{COMPOSIO_API_BASE_V3}/connected_accounts/link");
         let body = json!({
             "auth_config_id": auth_config_id,
@@ -464,7 +711,7 @@ impl ComposioTool {
         let resp = self
             .client()
             .post(&url)
-            .header("x-api-key", &self.api_key)
+            .header("x-api-key", api_key)
             .json(&body)
             .send()
             .await?;
@@ -491,6 +738,7 @@ impl ComposioTool {
         app_name: &str,
         entity_id: &str,
     ) -> anyhow::Result<ComposioConnectionLink> {
+        let api_key = self.direct_api_key()?;
         let url = format!("{COMPOSIO_API_BASE_V2}/connectedAccounts");
 
         let body = json!({
@@ -501,7 +749,7 @@ impl ComposioTool {
         let resp = self
             .client()
             .post(&url)
-            .header("x-api-key", &self.api_key)
+            .header("x-api-key", api_key)
             .json(&body)
             .send()
             .await?;
@@ -529,13 +777,21 @@ impl ComposioTool {
     /// the LLM needs to construct correct `params` for `execute`.
     async fn get_tool_schema(&self, tool_slug: &str) -> anyhow::Result<serde_json::Value> {
         let slug = normalize_tool_slug(tool_slug);
+        if self.is_proxy() {
+            return self
+                .proxy_call("get_tool", json!({ "slug": slug }))
+                .await
+                .with_context(|| format!("Composio tool schema lookup failed for '{slug}'"));
+        }
+
+        let api_key = self.direct_api_key()?;
         let url = format!("{COMPOSIO_API_BASE_V3}/tools/{slug}");
-        ensure_https(&url)?;
+        ensure_https_or_local(&url)?;
 
         let resp = self
             .client()
             .get(&url)
-            .header("x-api-key", &self.api_key)
+            .header("x-api-key", api_key)
             .query(&[("version", COMPOSIO_TOOL_VERSION_LATEST)])
             .send()
             .await?;
@@ -553,12 +809,13 @@ impl ComposioTool {
     }
 
     async fn resolve_auth_config_id(&self, app_name: &str) -> anyhow::Result<String> {
+        let api_key = self.direct_api_key()?;
         let url = format!("{COMPOSIO_API_BASE_V3}/auth_configs");
 
         let resp = self
             .client()
             .get(&url)
-            .header("x-api-key", &self.api_key)
+            .header("x-api-key", api_key)
             .query(&[
                 ("toolkit_slug", app_name),
                 ("show_disabled", "true"),
@@ -721,11 +978,18 @@ impl Tool for ComposioTool {
                             let app_hint = app
                                 .map(|value| format!(" for app '{value}'"))
                                 .unwrap_or_default();
+                            let output = if self.is_proxy() {
+                                format!(
+                                    "No connected accounts found{app_hint}. Connections are managed by the ClawCraft dashboard — ask the user to connect it from Settings → Integrations (emit an [INTEGRATION_LINK] button)."
+                                )
+                            } else {
+                                format!(
+                                    "No connected accounts found{app_hint} for entity '{entity_id}'. Run action='connect' first."
+                                )
+                            };
                             return Ok(ToolResult {
                                 success: true,
-                                output: format!(
-                                    "No connected accounts found{app_hint} for entity '{entity_id}'. Run action='connect' first."
-                                ),
+                                output,
                                 error: None,
                             });
                         }
@@ -819,6 +1083,24 @@ impl Tool for ComposioTool {
             }
 
             "connect" => {
+                // Proxy mode: the OAuth link flow lives in the ClawCraft dashboard,
+                // not in the pod. Refuse before any policy check or network call.
+                if self.is_proxy() {
+                    let app = args
+                        .get("app")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|app| !app.is_empty())
+                        .unwrap_or("the app");
+                    return Ok(ToolResult {
+                        success: false,
+                        output: String::new(),
+                        error: Some(format!(
+                            "Connections are managed by the ClawCraft dashboard — ask the user to connect {app} from Settings → Integrations (emit an [INTEGRATION_LINK] button). action='connect' is unavailable in proxy mode."
+                        )),
+                    });
+                }
+
                 if let Err(error) = self
                     .security
                     .enforce_tool_operation(ToolOperation::Act, "composio.connect")
@@ -1935,5 +2217,258 @@ mod tests {
         assert_eq!(body["version"], json!(COMPOSIO_TOOL_VERSION_LATEST));
         assert!(body.get("connected_account_id").is_none());
         assert!(body.get("user_id").is_none());
+    }
+
+    // ── Proxy transport ───────────────────────────────────────
+
+    const PROXY_URL: &str = "https://deploy.convex.site/composio-proxy";
+
+    fn proxy_tool() -> ComposioTool {
+        ComposioTool::with_proxy(PROXY_URL, "Bearer per-user-token", None, test_security())
+    }
+
+    fn assert_no_identity_fields(body: &serde_json::Value) {
+        for forbidden in ["user_id", "entity_id", "connected_account_id", "version"] {
+            assert!(
+                body.get(forbidden).is_none(),
+                "proxy body must not carry '{forbidden}': {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_proxy_request_execute_omits_identity_fields() {
+        let tool = proxy_tool();
+        let (url, body) = tool.build_proxy_request(
+            "execute",
+            ComposioTool::proxy_execute_fields(
+                "GMAIL_SEND_EMAIL",
+                json!({"to": "test@example.com"}),
+                None,
+            ),
+        );
+
+        assert_eq!(url, PROXY_URL);
+        assert_eq!(body["op"], json!("execute"));
+        assert_eq!(body["slug"], json!("GMAIL_SEND_EMAIL"));
+        assert_eq!(body["arguments"]["to"], json!("test@example.com"));
+        assert!(body.get("text").is_none());
+        assert_no_identity_fields(&body);
+        assert_eq!(
+            body.as_object().unwrap().len(),
+            3,
+            "exactly op/slug/arguments"
+        );
+    }
+
+    #[test]
+    fn build_proxy_request_execute_prefers_text() {
+        let tool = proxy_tool();
+        let (url, body) = tool.build_proxy_request(
+            "execute",
+            ComposioTool::proxy_execute_fields(
+                "GMAIL_SEND_EMAIL",
+                json!({"to": "ignored@example.com"}),
+                Some("email bob about lunch"),
+            ),
+        );
+
+        assert_eq!(url, PROXY_URL);
+        assert_eq!(body["op"], json!("execute"));
+        assert_eq!(body["slug"], json!("GMAIL_SEND_EMAIL"));
+        assert_eq!(body["text"], json!("email bob about lunch"));
+        assert!(
+            body.get("arguments").is_none(),
+            "text and arguments are mutually exclusive"
+        );
+        assert_no_identity_fields(&body);
+    }
+
+    #[test]
+    fn build_proxy_request_list_tools_carries_toolkit() {
+        let tool = proxy_tool();
+        let (url, body) = tool.build_proxy_request(
+            "list_tools",
+            ComposioTool::proxy_toolkit_fields(Some(" Gmail ")),
+        );
+        assert_eq!(url, PROXY_URL);
+        assert_eq!(body, json!({"op": "list_tools", "toolkit": "gmail"}));
+
+        let (_, accounts_body) = tool.build_proxy_request(
+            "list_connected_accounts",
+            ComposioTool::proxy_toolkit_fields(Some("github")),
+        );
+        assert_eq!(
+            accounts_body,
+            json!({"op": "list_connected_accounts", "toolkit": "github"})
+        );
+    }
+
+    #[test]
+    fn build_proxy_request_list_tools_omits_toolkit_when_none() {
+        let tool = proxy_tool();
+        let (_, body) =
+            tool.build_proxy_request("list_tools", ComposioTool::proxy_toolkit_fields(None));
+        assert_eq!(body, json!({"op": "list_tools"}));
+
+        let (_, blank) = tool.build_proxy_request(
+            "list_tools",
+            ComposioTool::proxy_toolkit_fields(Some("   ")),
+        );
+        assert_eq!(blank, json!({"op": "list_tools"}));
+
+        let (_, get_tool) =
+            tool.build_proxy_request("get_tool", json!({"slug": "gmail-send-email"}));
+        assert_eq!(
+            get_tool,
+            json!({"op": "get_tool", "slug": "gmail-send-email"})
+        );
+    }
+
+    #[test]
+    fn ensure_https_or_local_accepts_local_http_rejects_public_http() {
+        assert!(ensure_https_or_local("https://x.convex.site/p").is_ok());
+        assert!(ensure_https_or_local("http://host.docker.internal:3211/x").is_ok());
+        assert!(ensure_https_or_local("http://localhost:3211/x").is_ok());
+        assert!(ensure_https_or_local("http://127.0.0.1:3211/x").is_ok());
+        assert!(ensure_https_or_local("http://[::1]:3211/x").is_ok());
+
+        assert!(ensure_https_or_local("http://evil.com/x").is_err());
+        assert!(
+            ensure_https_or_local("http://localhost.evil.com/x").is_err(),
+            "no suffix matching on the host"
+        );
+        assert!(ensure_https_or_local("http://evil.com/localhost").is_err());
+        assert!(ensure_https_or_local("ftp://localhost/x").is_err());
+        assert!(ensure_https_or_local("not a url").is_err());
+    }
+
+    #[test]
+    fn from_config_prefers_proxy_when_both_set() {
+        let cfg = ComposioConfig {
+            enabled: true,
+            api_key: Some("comp-key".into()),
+            entity_id: "user42".into(),
+            proxy_url: Some(PROXY_URL.into()),
+            auth_header: Some("Bearer tok".into()),
+        };
+        let tool = ComposioTool::from_config(&cfg, test_security()).expect("tool registers");
+        assert!(tool.is_proxy());
+        match tool.transport() {
+            ComposioTransport::Proxy { url, auth_header } => {
+                assert_eq!(url, PROXY_URL);
+                assert_eq!(auth_header, "Bearer tok");
+            }
+            other => panic!("expected Proxy transport, got {other:?}"),
+        }
+        assert_eq!(tool.default_entity_id, "user42");
+
+        let direct_cfg = ComposioConfig {
+            enabled: true,
+            api_key: Some("comp-key".into()),
+            ..ComposioConfig::default()
+        };
+        let direct = ComposioTool::from_config(&direct_cfg, test_security()).expect("direct");
+        assert!(!direct.is_proxy());
+        match direct.transport() {
+            ComposioTransport::Direct { api_key } => assert_eq!(api_key, "comp-key"),
+            other => panic!("expected Direct transport, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn from_config_none_when_disabled() {
+        let cfg = ComposioConfig {
+            enabled: false,
+            api_key: Some("comp-key".into()),
+            proxy_url: Some(PROXY_URL.into()),
+            auth_header: Some("Bearer tok".into()),
+            ..ComposioConfig::default()
+        };
+        assert!(ComposioTool::from_config(&cfg, test_security()).is_none());
+    }
+
+    #[test]
+    fn from_config_none_when_enabled_without_transport() {
+        let cfg = ComposioConfig {
+            enabled: true,
+            ..ComposioConfig::default()
+        };
+        assert!(ComposioTool::from_config(&cfg, test_security()).is_none());
+
+        let blank = ComposioConfig {
+            enabled: true,
+            api_key: Some("  ".into()),
+            proxy_url: Some("".into()),
+            ..ComposioConfig::default()
+        };
+        assert!(ComposioTool::from_config(&blank, test_security()).is_none());
+    }
+
+    #[tokio::test]
+    async fn connect_in_proxy_mode_returns_guidance_without_network() {
+        // `.invalid` is reserved (RFC 2606) and never resolves; if this test
+        // ever hits the network it fails fast with a DNS error rather than hanging.
+        let tool = ComposioTool::with_proxy(
+            "https://example.invalid/composio-proxy",
+            "Bearer tok",
+            None,
+            test_security(),
+        );
+        let result = tool
+            .execute(json!({"action": "connect", "app": "gmail"}))
+            .await
+            .expect("connect returns a ToolResult, not an Err");
+
+        assert!(!result.success);
+        assert!(result.output.is_empty());
+        let error = result.error.expect("guidance error");
+        assert!(error.contains("dashboard"), "{error}");
+        assert!(error.contains("gmail"), "{error}");
+        assert!(error.contains("[INTEGRATION_LINK]"), "{error}");
+        assert!(error.contains("unavailable in proxy mode"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn connect_in_proxy_mode_refuses_even_in_readonly_policy() {
+        let readonly = Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::ReadOnly,
+            ..SecurityPolicy::default()
+        });
+        let tool = ComposioTool::with_proxy(
+            "https://example.invalid/composio-proxy",
+            "Bearer tok",
+            None,
+            readonly,
+        );
+        let result = tool
+            .execute(json!({"action": "connect", "auth_config_id": "ac_1"}))
+            .await
+            .unwrap();
+        assert!(!result.success);
+        let error = result.error.unwrap();
+        assert!(error.contains("dashboard"), "{error}");
+        assert!(
+            error.contains("the app"),
+            "falls back when no app given: {error}"
+        );
+    }
+
+    #[test]
+    fn with_proxy_trims_url_and_header() {
+        let tool = ComposioTool::with_proxy(
+            "  https://deploy.convex.site/composio-proxy \n",
+            "Bearer tok\n",
+            Some("  user42  "),
+            test_security(),
+        );
+        match tool.transport() {
+            ComposioTransport::Proxy { url, auth_header } => {
+                assert_eq!(url, PROXY_URL);
+                assert_eq!(auth_header, "Bearer tok");
+            }
+            other => panic!("expected Proxy, got {other:?}"),
+        }
+        assert_eq!(tool.default_entity_id, "user42");
     }
 }

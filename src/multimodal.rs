@@ -577,12 +577,11 @@ pub async fn normalize_local_audio(source: &str, max_bytes: usize) -> anyhow::Re
         .map(|e| e.to_ascii_lowercase())
         .unwrap_or_default();
 
-    let (_, format) = audio_format_from_extension(&ext).ok_or_else(|| {
-        MultimodalError::UnsupportedMime {
+    let (_, format) =
+        audio_format_from_extension(&ext).ok_or_else(|| MultimodalError::UnsupportedMime {
             input: source.to_string(),
             mime: format!("unknown audio extension: .{ext}"),
-        }
-    })?;
+        })?;
 
     Ok(AudioRef {
         data: STANDARD.encode(&bytes),
@@ -1107,19 +1106,46 @@ mod tests {
 
     #[test]
     fn audio_format_from_extension_known_formats() {
-        assert_eq!(audio_format_from_extension("mp3"), Some(("audio/mpeg", "mp3")));
-        assert_eq!(audio_format_from_extension("wav"), Some(("audio/wav", "wav")));
-        assert_eq!(audio_format_from_extension("webm"), Some(("audio/webm", "webm")));
-        assert_eq!(audio_format_from_extension("ogg"), Some(("audio/ogg", "ogg")));
-        assert_eq!(audio_format_from_extension("flac"), Some(("audio/flac", "flac")));
-        assert_eq!(audio_format_from_extension("m4a"), Some(("audio/mp4", "m4a")));
-        assert_eq!(audio_format_from_extension("aac"), Some(("audio/aac", "aac")));
+        assert_eq!(
+            audio_format_from_extension("mp3"),
+            Some(("audio/mpeg", "mp3"))
+        );
+        assert_eq!(
+            audio_format_from_extension("wav"),
+            Some(("audio/wav", "wav"))
+        );
+        assert_eq!(
+            audio_format_from_extension("webm"),
+            Some(("audio/webm", "webm"))
+        );
+        assert_eq!(
+            audio_format_from_extension("ogg"),
+            Some(("audio/ogg", "ogg"))
+        );
+        assert_eq!(
+            audio_format_from_extension("flac"),
+            Some(("audio/flac", "flac"))
+        );
+        assert_eq!(
+            audio_format_from_extension("m4a"),
+            Some(("audio/mp4", "m4a"))
+        );
+        assert_eq!(
+            audio_format_from_extension("aac"),
+            Some(("audio/aac", "aac"))
+        );
     }
 
     #[test]
     fn audio_format_from_extension_case_insensitive() {
-        assert_eq!(audio_format_from_extension("MP3"), Some(("audio/mpeg", "mp3")));
-        assert_eq!(audio_format_from_extension("WAV"), Some(("audio/wav", "wav")));
+        assert_eq!(
+            audio_format_from_extension("MP3"),
+            Some(("audio/mpeg", "mp3"))
+        );
+        assert_eq!(
+            audio_format_from_extension("WAV"),
+            Some(("audio/wav", "wav"))
+        );
     }
 
     #[test]
@@ -1135,7 +1161,10 @@ mod tests {
     fn count_audio_markers_counts_user_messages_only() {
         let messages = vec![
             ChatMessage::user("[AUDIO:/a.mp3] first".to_string()),
-            ChatMessage { role: "assistant".into(), content: "[AUDIO:/b.mp3] ignored".into() },
+            ChatMessage {
+                role: "assistant".into(),
+                content: "[AUDIO:/b.mp3] ignored".into(),
+            },
             ChatMessage::user("[AUDIO:/c.wav] second".to_string()),
         ];
         assert_eq!(count_audio_markers(&messages), 2);
@@ -1169,7 +1198,9 @@ mod tests {
         assert_eq!(result.format, "mp3");
         assert!(!result.data.is_empty());
         // Verify round-trip
-        let decoded = base64::engine::general_purpose::STANDARD.decode(&result.data).unwrap();
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(&result.data)
+            .unwrap();
         assert_eq!(decoded, b"fake mp3 data");
 
         let _ = tokio::fs::remove_dir_all(&dir).await;

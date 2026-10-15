@@ -60,6 +60,7 @@ Built by students and members of the Harvard, MIT, and Sundai.Club communities.
 Sovereign fork with a pre-shared token functionality to simplify and speed up container service load time when hosted in Kubernetes.
 
 #### Change Log
+* **alpha-p10.7b**: Composio proxy transport (`[composio] proxy_url`/`auth_header`), identity-bound via ClawCraft `/composio-proxy`; tool registers without `api_key`; `connect` disabled in proxy mode; system-prompt advert matches registration.
 * **alpha-p10.7**: Add dev hotswap; fix laminar spans: `a`; fixed more spans.
 * **alpha-p10.6**: Add inner thoughts; add synthetic span for OTEL.
 * **alpha-p10.5**: Add Praxis 0.9.0; add TBD to dev repo; fix session context issue.
@@ -114,10 +115,10 @@ gh auth status
 # dev loop; make changes directly to this codebase and hot-swap the binary into the clawcraft container for sub 3min builds
 ./dev/hotswap/hotswap.sh
 
-export TAG=0.6.9-alpha-p10.7a;
+export TAG=0.6.9-alpha-p10.7b;
 # export TAG=0.6.9-alpha-p10.5b; # needed to break cache
 export GITHUB_TOKEN=$(gh auth token);
-export PRAXIS_VERSION=0.9.0;
+export PRAXIS_VERSION=0.10.0;
 
 # ARM builds for lcoal testing on MAC; 15 minute build
 IMAGE=catonmat/zeroclaw && \

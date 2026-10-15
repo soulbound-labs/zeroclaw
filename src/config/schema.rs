@@ -2494,10 +2494,42 @@ pub struct ComposioConfig {
     /// Default entity ID for multi-user setups
     #[serde(default = "default_entity_id")]
     pub entity_id: String,
+    /// Identity-bound proxy: when set, every Composio API call is POSTed here
+    /// instead of backend.composio.dev. Takes precedence over `api_key`.
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+    /// Sent verbatim as the `Authorization` header to `proxy_url`
+    /// (e.g. "Bearer <token>"). Stored encrypted when secrets.encrypt = true.
+    #[serde(default)]
+    #[secret]
+    pub auth_header: Option<String>,
 }
 
 fn default_entity_id() -> String {
     "default".into()
+}
+
+fn is_non_blank(value: Option<&str>) -> bool {
+    value.is_some_and(|v| !v.trim().is_empty())
+}
+
+impl ComposioConfig {
+    /// True when a non-blank `proxy_url` is configured (Proxy transport available).
+    pub fn has_proxy(&self) -> bool {
+        is_non_blank(self.proxy_url.as_deref())
+    }
+
+    /// True when a non-blank `api_key` is configured (Direct transport available).
+    pub fn has_api_key(&self) -> bool {
+        is_non_blank(self.api_key.as_deref())
+    }
+
+    /// True when the integration is enabled AND at least one transport is
+    /// configured. Tool registration and system-prompt advertisement must
+    /// both key off this so the model is never offered a tool that does not exist.
+    pub fn is_active(&self) -> bool {
+        self.enabled && (self.has_proxy() || self.has_api_key())
+    }
 }
 
 impl Default for ComposioConfig {
@@ -2506,6 +2538,8 @@ impl Default for ComposioConfig {
             enabled: false,
             api_key: None,
             entity_id: default_entity_id(),
+            proxy_url: None,
+            auth_header: None,
         }
     }
 }
@@ -12016,6 +12050,7 @@ default_temperature = 0.7
         config.config_path = dir.join("config.toml");
         config.api_key = Some("root-credential".into());
         config.composio.api_key = Some("composio-credential".into());
+        config.composio.auth_header = Some("Bearer composio-proxy-token".into());
         config.browser.computer_use.api_key = Some("browser-credential".into());
         config.web_search.brave_api_key = Some("brave-credential".into());
         config.storage.provider.config.db_url = Some("postgres://user:pw@host/db".into());
@@ -12070,6 +12105,15 @@ default_temperature = 0.7
         assert_eq!(
             store.decrypt(composio_encrypted).unwrap(),
             "composio-credential"
+        );
+
+        let composio_auth_encrypted = stored.composio.auth_header.as_deref().unwrap();
+        assert!(crate::security::SecretStore::is_encrypted(
+            composio_auth_encrypted
+        ));
+        assert_eq!(
+            store.decrypt(composio_auth_encrypted).unwrap(),
+            "Bearer composio-proxy-token"
         );
 
         let browser_encrypted = stored.browser.computer_use.api_key.as_deref().unwrap();
@@ -12996,12 +13040,97 @@ default_temperature = 0.7
             enabled: true,
             api_key: Some("comp-key-123".into()),
             entity_id: "user42".into(),
+            proxy_url: Some("https://deploy.convex.site/composio-proxy".into()),
+            auth_header: Some("Bearer tok-1".into()),
         };
         let toml_str = toml::to_string(&c).unwrap();
         let parsed: ComposioConfig = toml::from_str(&toml_str).unwrap();
         assert!(parsed.enabled);
         assert_eq!(parsed.api_key.as_deref(), Some("comp-key-123"));
         assert_eq!(parsed.entity_id, "user42");
+        assert_eq!(
+            parsed.proxy_url.as_deref(),
+            Some("https://deploy.convex.site/composio-proxy")
+        );
+        assert_eq!(parsed.auth_header.as_deref(), Some("Bearer tok-1"));
+    }
+
+    #[test]
+    async fn composio_config_parses_proxy_fields() {
+        let toml_str = r#"
+enabled = true
+proxy_url = "https://deploy.convex.site/composio-proxy"
+auth_header = "Bearer per-user-token"
+"#;
+        let parsed: ComposioConfig = toml::from_str(toml_str).unwrap();
+        assert!(parsed.enabled);
+        assert!(parsed.api_key.is_none());
+        assert_eq!(
+            parsed.proxy_url.as_deref(),
+            Some("https://deploy.convex.site/composio-proxy")
+        );
+        assert_eq!(parsed.auth_header.as_deref(), Some("Bearer per-user-token"));
+        assert_eq!(parsed.entity_id, "default");
+        assert!(parsed.has_proxy());
+        assert!(!parsed.has_api_key());
+        assert!(parsed.is_active());
+    }
+
+    #[test]
+    async fn composio_config_is_active_matrix() {
+        let base = ComposioConfig::default();
+        assert!(!base.is_active(), "disabled + no transport");
+
+        let enabled_only = ComposioConfig {
+            enabled: true,
+            ..ComposioConfig::default()
+        };
+        assert!(!enabled_only.is_active(), "enabled without transport");
+
+        let blank_key = ComposioConfig {
+            enabled: true,
+            api_key: Some("   ".into()),
+            ..ComposioConfig::default()
+        };
+        assert!(!blank_key.has_api_key());
+        assert!(!blank_key.is_active(), "whitespace-only api_key is empty");
+
+        let blank_proxy = ComposioConfig {
+            enabled: true,
+            proxy_url: Some("".into()),
+            ..ComposioConfig::default()
+        };
+        assert!(!blank_proxy.has_proxy());
+        assert!(
+            !blank_proxy.is_active(),
+            "empty proxy_url is not a transport"
+        );
+
+        let direct = ComposioConfig {
+            enabled: true,
+            api_key: Some("comp-key".into()),
+            ..ComposioConfig::default()
+        };
+        assert!(direct.is_active(), "enabled + api_key");
+
+        let proxy = ComposioConfig {
+            enabled: true,
+            proxy_url: Some("https://x.convex.site/composio-proxy".into()),
+            auth_header: Some("Bearer t".into()),
+            ..ComposioConfig::default()
+        };
+        assert!(proxy.is_active(), "enabled + proxy_url");
+
+        let disabled_with_both = ComposioConfig {
+            enabled: false,
+            api_key: Some("comp-key".into()),
+            proxy_url: Some("https://x.convex.site/composio-proxy".into()),
+            ..ComposioConfig::default()
+        };
+        assert!(
+            !disabled_with_both.is_active(),
+            "disabled wins over configured transports"
+        );
     }
 
     #[test]

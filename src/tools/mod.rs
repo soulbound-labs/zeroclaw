@@ -342,8 +342,6 @@ pub fn all_tools(
     config: Arc<Config>,
     security: &Arc<SecurityPolicy>,
     memory: Arc<dyn Memory>,
-    composio_key: Option<&str>,
-    composio_entity_id: Option<&str>,
     browser_config: &crate::config::BrowserConfig,
     http_config: &crate::config::HttpRequestConfig,
     web_fetch_config: &crate::config::WebFetchConfig,
@@ -365,8 +363,6 @@ pub fn all_tools(
         security,
         Arc::new(NativeRuntime::new()),
         memory,
-        composio_key,
-        composio_entity_id,
         browser_config,
         http_config,
         web_fetch_config,
@@ -389,8 +385,6 @@ pub fn all_tools_with_runtime(
     security: &Arc<SecurityPolicy>,
     runtime: Arc<dyn RuntimeAdapter>,
     memory: Arc<dyn Memory>,
-    composio_key: Option<&str>,
-    composio_entity_id: Option<&str>,
     browser_config: &crate::config::BrowserConfig,
     http_config: &crate::config::HttpRequestConfig,
     web_fetch_config: &crate::config::WebFetchConfig,
@@ -789,14 +783,11 @@ pub fn all_tools_with_runtime(
         tool_arcs.push(Arc::new(SopStatusTool::new(Arc::clone(&sop_engine))));
     }
 
-    if let Some(key) = composio_key {
-        if !key.is_empty() {
-            tool_arcs.push(Arc::new(ComposioTool::new(
-                key,
-                composio_entity_id,
-                security.clone(),
-            )));
-        }
+    // Composio: registered iff `[composio]` is enabled AND carries a transport
+    // (proxy_url or api_key). The system-prompt advert keys off the same
+    // `ComposioConfig::is_active()` so the model is never offered a missing tool.
+    if let Some(tool) = ComposioTool::from_config(&root_config.composio, security.clone()) {
+        tool_arcs.push(Arc::new(tool));
     }
 
     // Emoji reaction tool — always registered; channel map populated later by start_channels.
@@ -1084,8 +1075,6 @@ mod tests {
             Arc::new(Config::default()),
             &security,
             mem,
-            None,
-            None,
             &browser,
             &http,
             &crate::config::WebFetchConfig::default(),
@@ -1127,8 +1116,6 @@ mod tests {
             Arc::new(Config::default()),
             &security,
             mem,
-            None,
-            None,
             &browser,
             &http,
             &crate::config::WebFetchConfig::default(),
@@ -1283,8 +1270,6 @@ mod tests {
             Arc::new(Config::default()),
             &security,
             mem,
-            None,
-            None,
             &browser,
             &http,
             &crate::config::WebFetchConfig::default(),
@@ -1317,8 +1302,6 @@ mod tests {
             Arc::new(Config::default()),
             &security,
             mem,
-            None,
-            None,
             &browser,
             &http,
             &crate::config::WebFetchConfig::default(),
@@ -1352,8 +1335,6 @@ mod tests {
             Arc::new(cfg.clone()),
             &security,
             mem,
-            None,
-            None,
             &browser,
             &http,
             &crate::config::WebFetchConfig::default(),
@@ -1387,8 +1368,6 @@ mod tests {
             Arc::new(cfg.clone()),
             &security,
             mem,
-            None,
-            None,
             &browser,
             &http,
             &crate::config::WebFetchConfig::default(),
@@ -1400,5 +1379,125 @@ mod tests {
         );
         let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
         assert!(!names.contains(&"read_skill"));
+    }
+
+    #[test]
+    fn all_tools_registers_composio_in_proxy_mode_without_api_key() {
+        let tmp = TempDir::new().unwrap();
+        let security = Arc::new(SecurityPolicy::default());
+        let mem_cfg = MemoryConfig {
+            backend: "markdown".into(),
+            ..MemoryConfig::default()
+        };
+        let mem: Arc<dyn Memory> =
+            Arc::from(crate::memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+
+        let browser = BrowserConfig::default();
+        let http = crate::config::HttpRequestConfig::default();
+        let mut cfg = test_config(&tmp);
+        cfg.composio = crate::config::ComposioConfig {
+            enabled: true,
+            api_key: None,
+            proxy_url: Some("https://deploy.convex.site/composio-proxy".into()),
+            auth_header: Some("Bearer per-user-token".into()),
+            ..crate::config::ComposioConfig::default()
+        };
+        assert!(cfg.composio.is_active());
+
+        let (tools, _, _, _, _, _) = all_tools(
+            Arc::new(cfg.clone()),
+            &security,
+            mem,
+            &browser,
+            &http,
+            &crate::config::WebFetchConfig::default(),
+            tmp.path(),
+            &HashMap::new(),
+            None,
+            &cfg,
+            None,
+        );
+        let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
+        assert!(
+            names.contains(&"composio"),
+            "proxy transport must register the composio tool: {names:?}"
+        );
+    }
+
+    #[test]
+    fn all_tools_skips_composio_when_enabled_without_transport() {
+        let tmp = TempDir::new().unwrap();
+        let security = Arc::new(SecurityPolicy::default());
+        let mem_cfg = MemoryConfig {
+            backend: "markdown".into(),
+            ..MemoryConfig::default()
+        };
+        let mem: Arc<dyn Memory> =
+            Arc::from(crate::memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+
+        let browser = BrowserConfig::default();
+        let http = crate::config::HttpRequestConfig::default();
+        let mut cfg = test_config(&tmp);
+        cfg.composio = crate::config::ComposioConfig {
+            enabled: true,
+            ..crate::config::ComposioConfig::default()
+        };
+        assert!(!cfg.composio.is_active());
+
+        let (tools, _, _, _, _, _) = all_tools(
+            Arc::new(cfg.clone()),
+            &security,
+            mem,
+            &browser,
+            &http,
+            &crate::config::WebFetchConfig::default(),
+            tmp.path(),
+            &HashMap::new(),
+            None,
+            &cfg,
+            None,
+        );
+        let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
+        assert!(
+            !names.contains(&"composio"),
+            "enabled without a transport must not register composio: {names:?}"
+        );
+    }
+
+    #[test]
+    fn all_tools_registers_composio_in_direct_mode_with_api_key() {
+        let tmp = TempDir::new().unwrap();
+        let security = Arc::new(SecurityPolicy::default());
+        let mem_cfg = MemoryConfig {
+            backend: "markdown".into(),
+            ..MemoryConfig::default()
+        };
+        let mem: Arc<dyn Memory> =
+            Arc::from(crate::memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+
+        let browser = BrowserConfig::default();
+        let http = crate::config::HttpRequestConfig::default();
+        let mut cfg = test_config(&tmp);
+        cfg.composio = crate::config::ComposioConfig {
+            enabled: true,
+            api_key: Some("comp-key".into()),
+            ..crate::config::ComposioConfig::default()
+        };
+
+        let (tools, _, _, _, _, _) = all_tools(
+            Arc::new(cfg.clone()),
+            &security,
+            mem,
+            &browser,
+            &http,
+            &crate::config::WebFetchConfig::default(),
+            tmp.path(),
+            &HashMap::new(),
+            None,
+            &cfg,
+            None,
+        );
+        let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
+        assert!(names.contains(&"composio"), "{names:?}");
     }
 }

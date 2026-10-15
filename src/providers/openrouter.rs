@@ -397,7 +397,9 @@ impl OpenRouterProvider {
                         // Parse data URI: "data:image/jpeg;base64,/9j/4AAQ..."
                         if let Some(comma_idx) = url.find(',') {
                             let payload = &url[comma_idx + 1..];
-                            if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(payload) {
+                            if let Ok(bytes) =
+                                base64::engine::general_purpose::STANDARD.decode(payload)
+                            {
                                 if !bytes.is_empty() {
                                     return Some(bytes);
                                 }
@@ -434,9 +436,19 @@ impl OpenRouterProvider {
         // Detect format from magic bytes to use correct extension
         let ext = if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
             "jpg"
-        } else if bytes.len() >= 8 && bytes[0] == 0x89 && bytes[1] == b'P' && bytes[2] == b'N' && bytes[3] == b'G' {
+        } else if bytes.len() >= 8
+            && bytes[0] == 0x89
+            && bytes[1] == b'P'
+            && bytes[2] == b'N'
+            && bytes[3] == b'G'
+        {
             "png"
-        } else if bytes.len() >= 4 && bytes[0] == b'R' && bytes[1] == b'I' && bytes[2] == b'F' && bytes[3] == b'F' {
+        } else if bytes.len() >= 4
+            && bytes[0] == b'R'
+            && bytes[1] == b'I'
+            && bytes[2] == b'F'
+            && bytes[3] == b'F'
+        {
             "webp"
         } else {
             "png" // fallback
@@ -465,11 +477,7 @@ impl OpenRouterProvider {
                             .filter(|s| !s.is_empty())
                             .map(|s| format!("\n\n{s}"))
                             .unwrap_or_default();
-                        return format!(
-                            "Image saved to: {}{}",
-                            path.display(),
-                            text_part
-                        );
+                        return format!("Image saved to: {}{}", path.display(), text_part);
                     }
                     Err(e) => {
                         tracing::warn!("Failed to save generated image: {e}");
@@ -758,8 +766,8 @@ impl Provider for OpenRouterProvider {
             max_tokens: self.max_tokens,
             modalities: self.modalities.clone(),
             user: self.pod_user_id.clone(),
-    stream: None,
-    stream_options: None,
+            stream: None,
+            stream_options: None,
         };
 
         let response = self
@@ -801,11 +809,14 @@ impl Provider for OpenRouterProvider {
                 if let Some(image_bytes) = Self::extract_image_data(&images, &reasoning_details) {
                     match Self::save_image_to_workspace(workspace, &image_bytes) {
                         Ok(path) => {
-                            let text_part = result.text.as_deref()
+                            let text_part = result
+                                .text
+                                .as_deref()
                                 .filter(|s| !s.is_empty())
                                 .map(|s| format!("\n\n{s}"))
                                 .unwrap_or_default();
-                            result.text = Some(format!("Image saved to: {}{}", path.display(), text_part));
+                            result.text =
+                                Some(format!("Image saved to: {}{}", path.display(), text_part));
                         }
                         Err(e) => tracing::warn!("Failed to save generated image: {e}"),
                     }
@@ -889,8 +900,8 @@ impl Provider for OpenRouterProvider {
             max_tokens: self.max_tokens,
             modalities: self.modalities.clone(),
             user: self.pod_user_id.clone(),
-    stream: None,
-    stream_options: None,
+            stream: None,
+            stream_options: None,
         };
 
         let response = self
@@ -932,11 +943,14 @@ impl Provider for OpenRouterProvider {
                 if let Some(image_bytes) = Self::extract_image_data(&images, &reasoning_details) {
                     match Self::save_image_to_workspace(workspace, &image_bytes) {
                         Ok(path) => {
-                            let text_part = result.text.as_deref()
+                            let text_part = result
+                                .text
+                                .as_deref()
                                 .filter(|s| !s.is_empty())
                                 .map(|s| format!("\n\n{s}"))
                                 .unwrap_or_default();
-                            result.text = Some(format!("Image saved to: {}{}", path.display(), text_part));
+                            result.text =
+                                Some(format!("Image saved to: {}{}", path.display(), text_part));
                         }
                         Err(e) => tracing::warn!("Failed to save generated image: {e}"),
                     }
@@ -1055,8 +1069,7 @@ impl Provider for OpenRouterProvider {
                         if valid_up_to == 0 && utf8_buf.len() < 4 {
                             continue;
                         }
-                        let valid =
-                            String::from_utf8_lossy(&utf8_buf[..valid_up_to]).into_owned();
+                        let valid = String::from_utf8_lossy(&utf8_buf[..valid_up_to]).into_owned();
                         utf8_buf.drain(..valid_up_to);
                         valid
                     }
@@ -1093,11 +1106,8 @@ impl Provider for OpenRouterProvider {
                         if let Some(reason) = choice.finish_reason.as_deref() {
                             final_finish_reason = Some(reason.to_string());
                         }
-                        if let Some(reasoning) = choice
-                            .delta
-                            .reasoning
-                            .as_deref()
-                            .filter(|s| !s.is_empty())
+                        if let Some(reasoning) =
+                            choice.delta.reasoning.as_deref().filter(|s| !s.is_empty())
                         {
                             let event = StreamEvent::TextDelta(StreamChunk::reasoning(
                                 reasoning.to_string(),
@@ -1106,15 +1116,11 @@ impl Provider for OpenRouterProvider {
                                 return;
                             }
                         }
-                        if let Some(content) = choice
-                            .delta
-                            .content
-                            .as_deref()
-                            .filter(|s| !s.is_empty())
+                        if let Some(content) =
+                            choice.delta.content.as_deref().filter(|s| !s.is_empty())
                         {
-                            let event = StreamEvent::TextDelta(StreamChunk::delta(
-                                content.to_string(),
-                            ));
+                            let event =
+                                StreamEvent::TextDelta(StreamChunk::delta(content.to_string()));
                             if tx.send(Ok(event)).await.is_err() {
                                 return;
                             }
@@ -1446,7 +1452,10 @@ mod tests {
         let response: ApiChatResponse = serde_json::from_str(json).unwrap();
 
         assert_eq!(response.choices.len(), 1);
-        assert_eq!(response.choices[0].message.content.as_deref(), Some("Hi from OpenRouter"));
+        assert_eq!(
+            response.choices[0].message.content.as_deref(),
+            Some("Hi from OpenRouter")
+        );
     }
 
     #[test]
@@ -1662,7 +1671,9 @@ mod tests {
         let content = "Transcribe this\n\n[AUDIO:dGVzdA==|webm]";
         let value =
             serde_json::to_value(OpenRouterProvider::to_message_content("user", content)).unwrap();
-        let parts = value.as_array().expect("multimodal content should be an array");
+        let parts = value
+            .as_array()
+            .expect("multimodal content should be an array");
         assert_eq!(parts.len(), 2);
         assert_eq!(parts[0]["type"], "text");
         assert_eq!(parts[0]["text"], "Transcribe this");
@@ -1676,7 +1687,9 @@ mod tests {
         let content = "[IMAGE:data:image/png;base64,img]\n\n[AUDIO:aud|mp3]\n\nDescribe both";
         let value =
             serde_json::to_value(OpenRouterProvider::to_message_content("user", content)).unwrap();
-        let parts = value.as_array().expect("multimodal content should be an array");
+        let parts = value
+            .as_array()
+            .expect("multimodal content should be an array");
         assert_eq!(parts.len(), 3);
         // Text part
         assert_eq!(parts[0]["type"], "text");
@@ -2057,8 +2070,8 @@ mod tests {
             max_tokens: None,
             modalities: Some(vec!["image".into(), "text".into()]),
             user: None,
-    stream: None,
-    stream_options: None,
+            stream: None,
+            stream_options: None,
         };
         let json = serde_json::to_string(&request).unwrap();
         assert!(json.contains(r#""modalities":["image","text"]"#));
@@ -2075,8 +2088,8 @@ mod tests {
             max_tokens: None,
             modalities: None,
             user: None,
-    stream: None,
-    stream_options: None,
+            stream: None,
+            stream_options: None,
         };
         let json = serde_json::to_string(&request).unwrap();
         assert!(!json.contains("modalities"));
@@ -2121,8 +2134,8 @@ mod tests {
             max_tokens: None,
             modalities: None,
             user: Some("kd7a2a1aqrrxyhqjbdz449f3kh84mev6".into()),
-    stream: None,
-    stream_options: None,
+            stream: None,
+            stream_options: None,
         };
         let json = serde_json::to_string(&request).unwrap();
         assert!(json.contains(r#""user":"kd7a2a1aqrrxyhqjbdz449f3kh84mev6""#));
@@ -2149,7 +2162,10 @@ mod tests {
     fn response_deserializes_text_content_without_reasoning_details() {
         let json = r#"{"choices": [{"message": {"content": "hello"}}]}"#;
         let response: ApiChatResponse = serde_json::from_str(json).unwrap();
-        assert_eq!(response.choices[0].message.content.as_deref(), Some("hello"));
+        assert_eq!(
+            response.choices[0].message.content.as_deref(),
+            Some("hello")
+        );
         assert!(response.choices[0].message.reasoning_details.is_none());
     }
 
@@ -2164,7 +2180,10 @@ mod tests {
             }]
         }"#;
         let response: ApiChatResponse = serde_json::from_str(json).unwrap();
-        assert_eq!(response.choices[0].message.content.as_deref(), Some("description"));
+        assert_eq!(
+            response.choices[0].message.content.as_deref(),
+            Some("description")
+        );
         assert!(response.choices[0].message.reasoning_details.is_some());
     }
 
@@ -2179,8 +2198,15 @@ mod tests {
             }]
         }"#;
         let response: NativeChatResponse = serde_json::from_str(json).unwrap();
-        let details = response.choices[0].message.reasoning_details.as_ref().unwrap();
-        assert_eq!(details[0].detail_type.as_deref(), Some("reasoning.encrypted"));
+        let details = response.choices[0]
+            .message
+            .reasoning_details
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            details[0].detail_type.as_deref(),
+            Some("reasoning.encrypted")
+        );
         assert_eq!(details[0].data.as_deref(), Some("dGVzdA=="));
     }
 
@@ -2292,7 +2318,10 @@ mod tests {
                 data: Some(base64::engine::general_purpose::STANDARD.encode(b"IMG")),
             },
         ]);
-        assert_eq!(OpenRouterProvider::extract_image_data(&None, &details).unwrap(), b"IMG");
+        assert_eq!(
+            OpenRouterProvider::extract_image_data(&None, &details).unwrap(),
+            b"IMG"
+        );
     }
 
     // ── Image Generation: Disk Write (#18-22) ──────────────────
@@ -2308,7 +2337,13 @@ mod tests {
 
         assert!(path.exists());
         assert!(path.starts_with(dir.join("media")));
-        assert!(path.file_name().unwrap().to_str().unwrap().starts_with("generated-"));
+        assert!(
+            path.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("generated-")
+        );
         assert!(path.extension().unwrap() == "png");
 
         let written = std::fs::read(&path).unwrap();
@@ -2361,8 +2396,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        let provider = OpenRouterProvider::new(None, None)
-            .with_workspace_dir(dir.clone());
+        let provider = OpenRouterProvider::new(None, None).with_workspace_dir(dir.clone());
         let details = Some(vec![ReasoningDetail {
             detail_type: Some("reasoning.encrypted".into()),
             data: Some(base64::engine::general_purpose::STANDARD.encode(b"IMG_DATA")),
@@ -2381,8 +2415,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        let provider = OpenRouterProvider::new(None, None)
-            .with_workspace_dir(dir.clone());
+        let provider = OpenRouterProvider::new(None, None).with_workspace_dir(dir.clone());
         let details = Some(vec![ReasoningDetail {
             detail_type: Some("reasoning.encrypted".into()),
             data: Some(base64::engine::general_purpose::STANDARD.encode(b"IMG")),
@@ -2401,21 +2434,16 @@ mod tests {
 
     #[test]
     fn process_response_returns_text_when_no_image() {
-        let provider = OpenRouterProvider::new(None, None)
-            .with_workspace_dir(std::env::temp_dir());
+        let provider = OpenRouterProvider::new(None, None).with_workspace_dir(std::env::temp_dir());
 
-        let result = provider.process_response_with_image_save(
-            Some("normal text".into()),
-            &None,
-            &None,
-        );
+        let result =
+            provider.process_response_with_image_save(Some("normal text".into()), &None, &None);
         assert_eq!(result, "normal text");
     }
 
     #[test]
     fn process_response_returns_empty_when_no_image_and_null_content() {
-        let provider = OpenRouterProvider::new(None, None)
-            .with_workspace_dir(std::env::temp_dir());
+        let provider = OpenRouterProvider::new(None, None).with_workspace_dir(std::env::temp_dir());
 
         let result = provider.process_response_with_image_save(None, &None, &None);
         assert_eq!(result, "");
@@ -2462,9 +2490,12 @@ mod tests {
 
     #[test]
     fn provider_with_workspace_dir_sets_field() {
-        let provider = OpenRouterProvider::new(None, None)
-            .with_workspace_dir(PathBuf::from("/tmp/ws"));
-        assert_eq!(provider.workspace_dir.as_deref(), Some(Path::new("/tmp/ws")));
+        let provider =
+            OpenRouterProvider::new(None, None).with_workspace_dir(PathBuf::from("/tmp/ws"));
+        assert_eq!(
+            provider.workspace_dir.as_deref(),
+            Some(Path::new("/tmp/ws"))
+        );
     }
 
     #[test]
@@ -2485,15 +2516,13 @@ mod tests {
 
     #[test]
     fn with_modalities_sets_field() {
-        let provider = OpenRouterProvider::new(None, None)
-            .with_modalities(vec!["image".into()]);
+        let provider = OpenRouterProvider::new(None, None).with_modalities(vec!["image".into()]);
         assert_eq!(provider.modalities, Some(vec!["image".to_string()]));
     }
 
     #[test]
     fn with_modalities_empty_resets_to_none() {
-        let provider = OpenRouterProvider::new(None, None)
-            .with_modalities(vec![]);
+        let provider = OpenRouterProvider::new(None, None).with_modalities(vec![]);
         assert!(provider.modalities.is_none());
     }
 
@@ -2512,15 +2541,11 @@ mod tests {
 
     #[test]
     fn text_only_response_unaffected_by_image_handling() {
-        let provider = OpenRouterProvider::new(None, None)
-            .with_workspace_dir(std::env::temp_dir());
+        let provider = OpenRouterProvider::new(None, None).with_workspace_dir(std::env::temp_dir());
 
         // Normal text response, no images or reasoning_details
-        let result = provider.process_response_with_image_save(
-            Some("just text".into()),
-            &None,
-            &None,
-        );
+        let result =
+            provider.process_response_with_image_save(Some("just text".into()), &None, &None);
         assert_eq!(result, "just text");
     }
 
@@ -2549,7 +2574,9 @@ mod tests {
         // probe against deepseek-r1: delta.reasoning field, not
         // delta.reasoning_content.
         let line = r#"data: {"choices":[{"delta":{"content":"","role":"assistant","reasoning":"First, the","reasoning_details":[{"type":"reasoning.text","text":"First, the"}]}}]}"#;
-        let chunk = parse_or_sse_chunk(line).unwrap().expect("data: line should parse");
+        let chunk = parse_or_sse_chunk(line)
+            .unwrap()
+            .expect("data: line should parse");
         let choice = chunk.choices.first().expect("choice present");
         assert_eq!(choice.delta.reasoning.as_deref(), Some("First, the"));
         assert_eq!(choice.delta.content.as_deref(), Some(""));
@@ -2557,8 +2584,11 @@ mod tests {
 
     #[test]
     fn parse_or_sse_chunk_extracts_content_delta() {
-        let line = r#"data: {"choices":[{"delta":{"content":"17 * 23 = 391","role":"assistant"}}]}"#;
-        let chunk = parse_or_sse_chunk(line).unwrap().expect("data: line should parse");
+        let line =
+            r#"data: {"choices":[{"delta":{"content":"17 * 23 = 391","role":"assistant"}}]}"#;
+        let chunk = parse_or_sse_chunk(line)
+            .unwrap()
+            .expect("data: line should parse");
         let choice = chunk.choices.first().expect("choice present");
         assert_eq!(choice.delta.content.as_deref(), Some("17 * 23 = 391"));
         assert!(choice.delta.reasoning.is_none());
@@ -2569,7 +2599,9 @@ mod tests {
         // Older OpenAI-compatible proxies (and pre-rename OpenRouter) used
         // `reasoning_content`. The alias keeps that path working.
         let line = r#"data: {"choices":[{"delta":{"reasoning_content":"older format"}}]}"#;
-        let chunk = parse_or_sse_chunk(line).unwrap().expect("data: line should parse");
+        let chunk = parse_or_sse_chunk(line)
+            .unwrap()
+            .expect("data: line should parse");
         let choice = chunk.choices.first().expect("choice present");
         assert_eq!(choice.delta.reasoning.as_deref(), Some("older format"));
     }
@@ -2622,7 +2654,9 @@ mod tests {
                 arguments: Some("not valid json".into()),
             }),
         });
-        let tc = acc.into_provider_tool_call().expect("tool call materialized");
+        let tc = acc
+            .into_provider_tool_call()
+            .expect("tool call materialized");
         assert_eq!(tc.arguments, "{}");
     }
 }
